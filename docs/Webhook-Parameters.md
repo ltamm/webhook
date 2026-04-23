@@ -23,6 +23,12 @@ Usage of webhook:
         list available TLS cipher suites
   -logfile string
         send log output to a file; implicitly enables verbose logging
+  -hook-queue-timeout duration
+        maximum time a synchronous hook may wait in the queue before being rejected with 503; 0 = no timeout (default 0)
+  -max-concurrent-hooks int
+        maximum number of hook commands that can run concurrently; 0 = unlimited (default 0)
+  -max-hook-queue int
+        maximum number of hooks allowed to wait for a free execution slot; 0 = unlimited (only meaningful when -max-concurrent-hooks > 0) (default 0)
   -max-multipart-mem int
         maximum memory in bytes for parsing multipart form data before disk caching (default 1048576)
   -nopanic

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"flag"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/adnanh/webhook/internal/hook"
+	"github.com/adnanh/webhook/internal/hook/execlimit"
 	"github.com/adnanh/webhook/internal/middleware"
 	"github.com/adnanh/webhook/internal/pidfile"
 
@@ -50,11 +52,16 @@ var (
 	maxMultipartMem    = flag.Int64("max-multipart-mem", 1<<20, "maximum memory in bytes for parsing multipart form data before disk caching")
 	httpMethods        = flag.String("http-methods", "", `set default allowed HTTP methods (ie. "POST"); separate methods with comma`)
 	pidPath            = flag.String("pidfile", "", "create PID file at the given path")
+	maxConcurrentHooks = flag.Int("max-concurrent-hooks", 0, "maximum number of hook commands that can run concurrently; 0 = unlimited")
+	maxHookQueue       = flag.Int("max-hook-queue", 0, "maximum number of hooks allowed to wait for a free execution slot; 0 = unlimited (only meaningful when -max-concurrent-hooks > 0)")
+	hookQueueTimeout   = flag.Duration("hook-queue-timeout", 0, "maximum time a synchronous hook may wait in the queue before being rejected with 503; 0 = no timeout")
 
 	responseHeaders hook.ResponseHeaders
 	hooksFiles      hook.HooksFiles
 
 	loadedHooksFromFiles = make(map[string]hook.Hooks)
+
+	hookLimiter *execlimit.Limiter
 
 	watcher *fsnotify.Watcher
 	signals chan os.Signal
@@ -119,6 +126,8 @@ func main() {
 	if len(hooksFiles) == 0 {
 		hooksFiles = append(hooksFiles, "hooks.json")
 	}
+
+	hookLimiter = execlimit.New(*maxConcurrentHooks, *maxHookQueue)
 
 	// logQueue is a queue for log messages encountered during startup. We need
 	// to queue the messages so that we can handle any privilege dropping and
@@ -521,6 +530,21 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if matchedHook.CaptureCommandOutput {
+			// Sync mode: block the HTTP response until the command finishes.
+			// Acquire an execution slot, optionally with a queue wait timeout.
+			ctx := r.Context()
+			if *hookQueueTimeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, *hookQueueTimeout)
+				defer cancel()
+			}
+			if err := hookLimiter.Acquire(ctx); err != nil {
+				log.Printf("[%s] %s rejected while waiting for execution slot: %v\n", req.ID, matchedHook.ID, err)
+				rejectQueueFull(w)
+				return
+			}
+			defer hookLimiter.Release()
+
 			response, err := handleHook(matchedHook, req)
 
 			if err != nil {
@@ -539,7 +563,31 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 				fmt.Fprint(w, response)
 			}
 		} else {
-			go handleHook(matchedHook, req)
+			// Async mode: respond immediately; execute in the background.
+			// Check admission before sending the HTTP response so we can 503
+			// if the queue is already full.
+			alreadyHeld, waitFn, limErr := hookLimiter.AcquireAsync()
+			if limErr != nil {
+				running, waiting := hookLimiter.Stats()
+				log.Printf("[%s] %s rejected: queue full (running=%d, waiting=%d)\n", req.ID, matchedHook.ID, running, waiting)
+				rejectQueueFull(w)
+				return
+			}
+
+			if alreadyHeld {
+				go func() {
+					defer hookLimiter.Release()
+					handleHook(matchedHook, req) //nolint:errcheck
+				}()
+			} else {
+				running, waiting := hookLimiter.Stats()
+				log.Printf("[%s] %s queued (running=%d, waiting=%d)\n", req.ID, matchedHook.ID, running, waiting)
+				go func() {
+					waitFn()
+					defer hookLimiter.Release()
+					handleHook(matchedHook, req) //nolint:errcheck
+				}()
+			}
 
 			// Check if a success return code is configured for the hook
 			if matchedHook.SuccessHttpResponseCode != 0 {
@@ -662,6 +710,12 @@ func writeHttpResponseCode(w http.ResponseWriter, rid, hookId string, responseCo
 	} else {
 		log.Printf("[%s] %s got matched, but the configured return code %d is unknown - defaulting to 200\n", rid, hookId, responseCode)
 	}
+}
+
+func rejectQueueFull(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	fmt.Fprint(w, "Hook queue is full. Please retry in a few seconds.")
 }
 
 func reloadHooks(hooksFilePath string) {
